@@ -36,6 +36,8 @@ OR
 $ pipenv install && pipenv shell
 ```  
 
+Alternatively, run `nix-shell` to enter an environment with Python and the project dependencies.
+
 The program depends of only two **Python _3_** modules:
 ```python3
 lxml>=4.1.1

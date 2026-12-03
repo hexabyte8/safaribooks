@@ -228,7 +228,7 @@ class SafariBooks:
     LOGIN_URL = ORLY_BASE_URL + "/member/auth/login/"
     LOGIN_ENTRY_URL = SAFARI_BASE_URL + "/login/unified/?next=/home/"
 
-    API_TEMPLATE = SAFARI_BASE_URL + "/api/v1/book/{0}/"
+    API_TEMPLATE = SAFARI_BASE_URL + "/api/v2/epubs/urn:orm:book:{0}/"
 
     BASE_01_HTML = "<!DOCTYPE html>\n" \
                    "<html lang=\"en\" xml:lang=\"en\" xmlns=\"http://www.w3.org/1999/xhtml\"" \
@@ -303,8 +303,8 @@ class SafariBooks:
         "Accept-Encoding": "gzip, deflate",
         "Referer": LOGIN_ENTRY_URL,
         "Upgrade-Insecure-Requests": "1",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                      "Chrome/90.0.4430.212 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/124.0.0.0 Safari/537.36"
     }
 
     COOKIE_FLOAT_MAX_AGE_PATTERN = re.compile(r'(max-age=\d*\.\d*)', re.IGNORECASE)
@@ -380,19 +380,20 @@ class SafariBooks:
 
         self.cover = False
         self.get()
-        if not self.cover:
-            self.cover = self.get_default_cover() if "cover" in self.book_info else False
-            cover_html = self.parse_html(
-                html.fromstring("<div id=\"sbo-rt-content\"><img src=\"Images/{0}\"></div>".format(self.cover)), True
-            )
+        if not self.cover and self.book_info.get("cover"):
+            self.cover = self.get_default_cover()
+            if self.cover:
+                cover_html = self.parse_html(
+                    html.fromstring("<div id=\"sbo-rt-content\"><img src=\"Images/{0}\"></div>".format(self.cover)), True
+                )
 
-            self.book_chapters = [{
-                "filename": "default_cover.xhtml",
-                "title": "Cover"
-            }] + self.book_chapters
+                self.book_chapters = [{
+                    "filename": "default_cover.xhtml",
+                    "title": "Cover"
+                }] + self.book_chapters
 
-            self.filename = self.book_chapters[0]["filename"]
-            self.save_page_html(cover_html)
+                self.filename = self.book_chapters[0]["filename"]
+                self.save_page_html(cover_html)
 
         self.css_done_queue = Queue(0) if "win" not in sys.platform else WinQueue()
         self.display.info("Downloading book CSSs... (%s files)" % len(self.css), state=True)
@@ -529,47 +530,76 @@ class SafariBooks:
 
         self.display.info("Successfully authenticated.", state=True)
 
+    def api_json(self, url, resource):
+        response = self.requests_provider(url)
+        if response == 0:
+            self.display.exit("API: unable to retrieve {}.".format(resource))
+        if response.status_code != 200:
+            self.display.exit("API: unable to retrieve {} (HTTP {}).".format(resource, response.status_code))
+        try:
+            return response.json()
+        except ValueError:
+            self.display.exit("API: unable to retrieve {} (unexpected non-JSON response).".format(resource))
+
     def get_book_info(self):
-        response = self.requests_provider(self.api_url)
-        if response == 0:
-            self.display.exit("API: unable to retrieve book info.")
+        response = self.api_json(self.api_url, "book info")
+        if not isinstance(response, dict) or "title" not in response:
+            self.display.exit("API: unexpected book info response.")
 
-        response = response.json()
-        if not isinstance(response, dict) or len(response.keys()) == 1:
-            self.display.exit(self.display.api_error(response))
-
-        if "last_chapter_read" in response:
-            del response["last_chapter_read"]
-
-        for key, value in response.items():
+        desc = response.get("descriptions") or {}
+        result = {
+            "title": response.get("title", ""),
+            "authors": [],
+            "identifier": response.get("identifier", ""),
+            "isbn": response.get("isbn", ""),
+            "publishers": [],
+            "rights": "",
+            "description": desc.get("text/html", desc.get("text/plain", "")),
+            "issued": response.get("publication_date", ""),
+            "web_url": SAFARI_BASE_URL + "/library/view/-/{0}/".format(self.book_id),
+            "subjects": [{"name": t} for t in (response.get("tags") or [])],
+        }
+        if response.get("cover"):
+            result["cover"] = response["cover"]
+        for key, value in result.items():
             if value is None:
-                response[key] = 'n/a'
+                result[key] = "n/a"
+        return result
 
-        return response
+    def get_book_chapters(self):
+        def normalize(c):
+            ourn = c.get("ourn", "")
+            filename = ourn.split("chapter:")[-1] if "chapter:" in ourn else c.get("title", "chapter") + ".html"
+            assets = c.get("related_assets", {})
+            stylesheets = [{"url": u} for u in assets.get("stylesheets", [])]
+            images = assets.get("images", [])
+            return {
+                "filename": filename,
+                "title": c.get("title", ""),
+                "content": c.get("content_url", ""),
+                "asset_base_url": SAFARI_BASE_URL + "/api/v2/epubs/urn:orm:book:{0}/files".format(self.book_id),
+                "images": images,
+                "stylesheets": stylesheets,
+                "site_styles": [],
+            }
 
-    def get_book_chapters(self, page=1):
-        response = self.requests_provider(urljoin(self.api_url, "chapter/?page=%s" % page))
-        if response == 0:
+        all_chapters = []
+        next_url = (SAFARI_BASE_URL + "/api/v2/epub-chapters/?epub_identifier=urn:orm:book:{0}"
+                    .format(self.book_id))
+        while next_url:
+            data = self.api_json(next_url, "book chapters")
+            if not isinstance(data, dict) or "results" not in data:
+                self.display.exit("API: unexpected book chapters response.")
+
+            all_chapters.extend(normalize(c) for c in data["results"])
+            next_url = data.get("next")
+
+        if not all_chapters:
             self.display.exit("API: unable to retrieve book chapters.")
 
-        response = response.json()
-
-        if not isinstance(response, dict) or len(response.keys()) == 1:
-            self.display.exit(self.display.api_error(response))
-
-        if "results" not in response or not len(response["results"]):
-            self.display.exit("API: unable to retrieve book chapters.")
-
-        if response["count"] > sys.getrecursionlimit():
-            sys.setrecursionlimit(response["count"])
-
-        result = []
-        result.extend([c for c in response["results"] if "cover" in c["filename"] or "cover" in c["title"]])
-        for c in result:
-            del response["results"][response["results"].index(c)]
-
-        result += response["results"]
-        return result + (self.get_book_chapters(page + 1) if response["next"] else [])
+        covers = [c for c in all_chapters if "cover" in c["filename"].lower() or "cover" in c["title"].lower()]
+        rest = [c for c in all_chapters if c not in covers]
+        return covers + rest
 
     def get_default_cover(self):
         response = self.requests_provider(self.book_info["cover"], stream=True)
@@ -813,17 +843,13 @@ class SafariBooks:
             self.filename = next_chapter["filename"]
 
             asset_base_url = next_chapter['asset_base_url']
-            api_v2_detected = False
-            if 'v2' in next_chapter['content']:
-                asset_base_url = SAFARI_BASE_URL + "/api/v2/epubs/urn:orm:book:{}/files".format(self.book_id)
-                api_v2_detected = True
 
             if "images" in next_chapter and len(next_chapter["images"]):
                 for img_url in next_chapter['images']:
-                    if api_v2_detected:
-                        self.images.append(asset_base_url + '/' + img_url)
+                    if img_url.startswith('http'):
+                        self.images.append(img_url)
                     else:
-                        self.images.append(urljoin(next_chapter['asset_base_url'], img_url))
+                        self.images.append(urljoin(asset_base_url.rstrip("/") + "/", img_url))
 
 
             # Stylesheets
@@ -964,7 +990,7 @@ class SafariBooks:
         subjects = "\n".join("<dc:subject>{0}</dc:subject>".format(escape(sub.get("name", "n/d")))
                              for sub in self.book_info.get("subjects", []))
 
-        return self.CONTENT_OPF.format(
+        content_opf = self.CONTENT_OPF.format(
             (self.book_info.get("isbn",  self.book_id)),
             escape(self.book_title),
             authors,
@@ -978,6 +1004,10 @@ class SafariBooks:
             "\n".join(spine),
             self.book_chapters[0]["filename"].replace(".html", ".xhtml")
         )
+        if not self.cover:
+            content_opf = content_opf.replace('<meta name="cover" content="False"/>', "")
+            content_opf = re.sub(r"<guide>.*?</guide>", "", content_opf)
+        return content_opf
 
     @staticmethod
     def parse_toc(l, c=0, mx=0):
@@ -1002,23 +1032,30 @@ class SafariBooks:
 
         return r, c, mx
 
+    @staticmethod
+    def normalize_toc(items):
+        result = []
+        for item in items:
+            ourn = item.get("ourn", "")
+            filename = ourn.split("chapter:")[-1] if "chapter:" in ourn else ""
+            fragment = item.get("fragment", "")
+            result.append({
+                "depth": item.get("depth", 1),
+                "fragment": fragment,
+                "id": filename or fragment,
+                "label": item.get("title", ""),
+                "href": filename,
+                "children": SafariBooks.normalize_toc(item.get("children", [])),
+            })
+        return result
+
     def create_toc(self):
-        response = self.requests_provider(urljoin(self.api_url, "toc/"))
-        if response == 0:
-            self.display.exit("API: unable to retrieve book chapters. "
-                              "Don't delete any files, just run again this program"
-                              " in order to complete the `.epub` creation!")
+        response = self.api_json(urljoin(self.api_url, "table-of-contents/"), "book table of contents")
 
-        response = response.json()
+        if not isinstance(response, list):
+            self.display.exit("API: unexpected book table of contents response.")
 
-        if not isinstance(response, list) and len(response.keys()) == 1:
-            self.display.exit(
-                self.display.api_error(response) +
-                " Don't delete any files, just run again this program"
-                " in order to complete the `.epub` creation!"
-            )
-
-        navmap, _, max_depth = self.parse_toc(response)
+        navmap, _, max_depth = self.parse_toc(self.normalize_toc(response))
         return self.TOC_NCX.format(
             (self.book_info["isbn"] if self.book_info["isbn"] else self.book_id),
             max_depth,
