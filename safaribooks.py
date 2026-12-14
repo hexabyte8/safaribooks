@@ -9,13 +9,15 @@ import pathlib
 import getpass
 import logging
 import argparse
+import posixpath
+import zipfile
 import requests
 import traceback
 from html import escape
 from random import random
 from lxml import html, etree
 from multiprocessing import Process, Queue, Value
-from urllib.parse import urljoin, urlparse, parse_qs, quote_plus
+from urllib.parse import urljoin, urlparse, parse_qs, quote_plus, quote, unquote, urlsplit
 
 
 PATH = os.path.dirname(os.path.realpath(__file__))
@@ -34,6 +36,12 @@ PROFILE_URL = SAFARI_BASE_URL + "/profile/"
 # DEBUG
 USE_PROXY = False
 PROXIES = {"https": "https://127.0.0.1:8080"}
+
+
+def chapter_filename(name):
+    filename = quote(unquote(name), safe="").replace("~", "%7E").replace("%", "~")
+    stem, extension = os.path.splitext(filename)
+    return stem + ".xhtml" if extension.lower() in (".htm", ".html") else filename
 
 
 def load_cookies(filename):
@@ -278,13 +286,12 @@ class SafariBooks:
 
     API_TEMPLATE = SAFARI_BASE_URL + "/api/v2/epubs/urn:orm:book:{0}/"
 
-    BASE_01_HTML = "<!DOCTYPE html>\n" \
-                   "<html lang=\"en\" xml:lang=\"en\" xmlns=\"http://www.w3.org/1999/xhtml\"" \
-                   " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"" \
-                   " xsi:schemaLocation=\"http://www.w3.org/2002/06/xhtml2/" \
-                   " http://www.w3.org/MarkUp/SCHEMA/xhtml2.xsd\"" \
-                   " xmlns:epub=\"http://www.idpf.org/2007/ops\">\n" \
+    BASE_01_HTML = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" \
+                   "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" " \
+                   "\"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">\n" \
+                   "<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"en\">\n" \
                    "<head>\n" \
+                   "<title>{2}</title>\n" \
                    "{0}\n" \
                    "<style type=\"text/css\">" \
                    "body{{margin:1em;background-color:transparent!important;}}" \
@@ -336,7 +343,7 @@ class SafariBooks:
               " \"http://www.daisy.org/z3986/2005/ncx-2005-1.dtd\">\n" \
               "<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n" \
               "<head>\n" \
-              "<meta content=\"ID:ISBN:{0}\" name=\"dtb:uid\"/>\n" \
+              "<meta content=\"{0}\" name=\"dtb:uid\"/>\n" \
               "<meta content=\"{1}\" name=\"dtb:depth\"/>\n" \
               "<meta content=\"0\" name=\"dtb:totalPageCount\"/>\n" \
               "<meta content=\"0\" name=\"dtb:maxPageNumber\"/>\n" \
@@ -620,7 +627,9 @@ class SafariBooks:
     def get_book_chapters(self):
         def normalize(c):
             ourn = c.get("ourn", "")
-            filename = ourn.split("chapter:")[-1] if "chapter:" in ourn else c.get("title", "chapter") + ".html"
+            filename = chapter_filename(
+                ourn.split("chapter:")[-1] if "chapter:" in ourn else c.get("title", "chapter") + ".html"
+            )
             assets = c.get("related_assets", {})
             stylesheets = [{"url": u} for u in assets.get("stylesheets", [])]
             images = assets.get("images", [])
@@ -697,6 +706,14 @@ class SafariBooks:
     def link_replace(self, link):
         if link and not link.startswith("mailto"):
             if not self.url_is_absolute(link):
+                parsed = urlsplit(link)
+                target = chapter_filename(posixpath.normpath(unquote(parsed.path)).lstrip("./"))
+                for chapter in self.book_chapters:
+                    filename = chapter["filename"].replace(".html", ".xhtml")
+                    if filename in (target, target.replace(".html", ".xhtml")):
+                        return (quote(filename, safe="/") +
+                                ("?" + parsed.query if parsed.query else "") +
+                                ("#" + parsed.fragment if parsed.fragment else ""))
                 if any(x in link for x in ["cover", "images", "graphics"]) or \
                         self.is_image_link(link):
                     image = link.split("/")[-1]
@@ -776,6 +793,7 @@ class SafariBooks:
                     del css.attrib["data-template"]
 
                 try:
+                    css.set("type", "text/css")
                     page_css += html.tostring(css, method="xml", encoding='unicode') + "\n"
 
                 except (html.etree.ParseError, html.etree.ParserError) as parsing_error:
@@ -806,7 +824,7 @@ class SafariBooks:
             if first_page:
                 is_cover = self.get_cover(book_content)
                 if is_cover is not None:
-                    page_css = "<style>" \
+                    page_css = "<style type=\"text/css\">" \
                                "body{display:table;position:absolute;margin:0!important;height:100%;width:100%;}" \
                                "#Cover{display:table-cell;vertical-align:middle;text-align:center;}" \
                                "img{height:90vh;margin-left:auto;margin-right:auto;}" \
@@ -820,6 +838,8 @@ class SafariBooks:
 
                     self.cover = is_cover.attrib["src"]
 
+            for image in book_content.xpath(".//img[not(@alt)]"):
+                image.set("alt", "")
             xhtml = html.tostring(book_content, method="xml", encoding='unicode')
 
         except (html.etree.ParseError, html.etree.ParserError) as parsing_error:
@@ -877,7 +897,9 @@ class SafariBooks:
     def save_page_html(self, contents):
         self.filename = self.filename.replace(".html", ".xhtml")
         open(os.path.join(self.BOOK_PATH, "OEBPS", self.filename), "wb") \
-            .write(self.BASE_HTML.format(contents[0], contents[1]).encode("utf-8", 'xmlcharrefreplace'))
+            .write(self.BASE_HTML.format(contents[0], contents[1],
+                                         escape(self.chapter_title or self.book_title))
+                   .encode("utf-8", 'xmlcharrefreplace'))
         self.display.log("Created: %s" % self.filename)
 
     def get(self):
@@ -1014,20 +1036,22 @@ class SafariBooks:
 
         manifest = []
         spine = []
-        for c in self.book_chapters:
+        for index, c in enumerate(self.book_chapters):
             c["filename"] = c["filename"].replace(".html", ".xhtml")
-            item_id = escape("".join(c["filename"].split(".")[:-1]))
+            item_id = "chapter_{}".format(index)
             manifest.append("<item id=\"{0}\" href=\"{1}\" media-type=\"application/xhtml+xml\" />".format(
-                item_id, c["filename"]
+                item_id, escape(quote(c["filename"], safe="/"))
             ))
             spine.append("<itemref idref=\"{0}\"/>".format(item_id))
 
-        for i in set(self.images):
+        image_ids = {}
+        for index, i in enumerate(sorted(set(self.images))):
             dot_split = i.split(".")
-            head = "img_" + escape("".join(dot_split[:-1]))
+            head = "img_{}".format(index)
+            image_ids[i] = head
             extension = dot_split[-1]
             manifest.append("<item id=\"{0}\" href=\"Images/{1}\" media-type=\"image/{2}\" />".format(
-                head, i, "jpeg" if "jp" in extension else extension
+                head, escape(quote(i)), "jpeg" if "jp" in extension else extension
             ))
 
         for i in range(len(self.css)):
@@ -1050,13 +1074,15 @@ class SafariBooks:
             ", ".join(escape(pub.get("name", "")) for pub in self.book_info.get("publishers", [])),
             escape(self.book_info.get("rights", "")),
             self.book_info.get("issued", ""),
-            self.cover,
+            image_ids.get(os.path.basename(self.cover), "") if self.cover else "",
             "\n".join(manifest),
             "\n".join(spine),
-            self.book_chapters[0]["filename"].replace(".html", ".xhtml")
+            escape(quote(self.book_chapters[0]["filename"], safe="/"))
         )
-        if not self.cover:
-            content_opf = content_opf.replace('<meta name="cover" content="False"/>', "")
+        if not self.book_info.get("issued") or self.book_info["issued"] == "n/a":
+            content_opf = re.sub(r"<dc:date>.*?</dc:date>", "", content_opf)
+        if not self.cover or os.path.basename(self.cover) not in image_ids:
+            content_opf = content_opf.replace('<meta name="cover" content=""/>', "")
             content_opf = re.sub(r"<guide>.*?</guide>", "", content_opf)
         return content_opf
 
@@ -1071,8 +1097,10 @@ class SafariBooks:
             r += "<navPoint id=\"{0}\" playOrder=\"{1}\">" \
                  "<navLabel><text>{2}</text></navLabel>" \
                  "<content src=\"{3}\"/>".format(
-                    cc["fragment"] if len(cc["fragment"]) else cc["id"], c,
-                    escape(cc["label"]), cc["href"].replace(".html", ".xhtml").split("/")[-1]
+                    "nav_{}".format(c), c,
+                    escape(cc["label"]),
+                    escape(quote(cc["href"].replace(".html", ".xhtml"), safe="/") +
+                           ("#" + quote(cc["fragment"]) if cc["fragment"] else ""))
                  )
 
             if cc["children"]:
@@ -1088,7 +1116,7 @@ class SafariBooks:
         result = []
         for item in items:
             ourn = item.get("ourn", "")
-            filename = ourn.split("chapter:")[-1] if "chapter:" in ourn else ""
+            filename = chapter_filename(ourn.split("chapter:")[-1]) if "chapter:" in ourn else ""
             fragment = item.get("fragment", "")
             result.append({
                 "depth": item.get("depth", 1),
@@ -1110,13 +1138,14 @@ class SafariBooks:
         return self.TOC_NCX.format(
             (self.book_info["isbn"] if self.book_info["isbn"] else self.book_id),
             max_depth,
-            self.book_title,
-            ", ".join(aut.get("name", "") for aut in self.book_info.get("authors", [])),
+            escape(self.book_title),
+            escape(", ".join(aut.get("name", "") for aut in self.book_info.get("authors", []))),
             navmap
         )
 
     def create_epub(self):
-        open(os.path.join(self.BOOK_PATH, "mimetype"), "w").write("application/epub+zip")
+        with open(os.path.join(self.BOOK_PATH, "mimetype"), "w") as mimetype:
+            mimetype.write("application/epub+zip")
         meta_info = os.path.join(self.BOOK_PATH, "META-INF")
         if os.path.isdir(meta_info):
             self.display.log("META-INF directory already exists: %s" % meta_info)
@@ -1124,22 +1153,30 @@ class SafariBooks:
         else:
             os.makedirs(meta_info)
 
-        open(os.path.join(meta_info, "container.xml"), "wb").write(
-            self.CONTAINER_XML.encode("utf-8", "xmlcharrefreplace")
-        )
-        open(os.path.join(self.BOOK_PATH, "OEBPS", "content.opf"), "wb").write(
-            self.create_content_opf().encode("utf-8", "xmlcharrefreplace")
-        )
-        open(os.path.join(self.BOOK_PATH, "OEBPS", "toc.ncx"), "wb").write(
-            self.create_toc().encode("utf-8", "xmlcharrefreplace")
-        )
+        for path, content in (
+            (os.path.join(meta_info, "container.xml"), self.CONTAINER_XML),
+            (os.path.join(self.BOOK_PATH, "OEBPS", "content.opf"), self.create_content_opf()),
+            (os.path.join(self.BOOK_PATH, "OEBPS", "toc.ncx"), self.create_toc()),
+        ):
+            with open(path, "wb") as output:
+                output.write(content.encode("utf-8", "xmlcharrefreplace"))
 
-        zip_file = os.path.join(PATH, "Books", self.book_id)
-        if os.path.isfile(zip_file + ".zip"):
-            os.remove(zip_file + ".zip")
-
-        shutil.make_archive(zip_file, 'zip', self.BOOK_PATH)
-        os.rename(zip_file + ".zip", os.path.join(self.BOOK_PATH, self.book_id) + ".epub")
+        epub_file = os.path.join(self.BOOK_PATH, self.book_id + ".epub")
+        temp_file = epub_file + ".tmp"
+        try:
+            with zipfile.ZipFile(temp_file, "w") as archive:
+                archive.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                for directory in ("META-INF", "OEBPS"):
+                    root = os.path.join(self.BOOK_PATH, directory)
+                    for folder, _, files in os.walk(root):
+                        for filename in files:
+                            path = os.path.join(folder, filename)
+                            archive.write(path, os.path.relpath(path, self.BOOK_PATH),
+                                          compress_type=zipfile.ZIP_DEFLATED)
+            os.replace(temp_file, epub_file)
+        finally:
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
 
 
 # MAIN
