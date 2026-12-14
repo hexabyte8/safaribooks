@@ -36,6 +36,54 @@ USE_PROXY = False
 PROXIES = {"https": "https://127.0.0.1:8080"}
 
 
+def load_cookies(filename):
+    with open(filename, encoding="utf-8") as cookie_file:
+        data = json.load(cookie_file)
+
+    jar = requests.cookies.RequestsCookieJar()
+    if isinstance(data, dict):
+        if not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+            raise ValueError("cookie names and values must be strings")
+        jar.update(data)
+    elif isinstance(data, list):
+        for item in data:
+            if (not isinstance(item, dict) or
+                    not isinstance(item.get("name"), str) or
+                    not isinstance(item.get("value"), str) or
+                    not isinstance(item.get("domain"), str) or
+                    not isinstance(item.get("path", "/"), str)):
+                raise ValueError("each exported cookie must have a name, value, and domain")
+            expires = item.get("expirationDate")
+            if expires is not None:
+                if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+                    raise ValueError("cookie expirationDate must be a number")
+                expires = int(expires)
+            cookie = requests.cookies.create_cookie(
+                name=item["name"], value=item["value"], domain=item["domain"],
+                path=item.get("path") or "/", secure=bool(item.get("secure", False)),
+                expires=expires,
+            )
+            if item.get("hostOnly"):
+                cookie.domain_specified = False
+            jar.set_cookie(cookie)
+    else:
+        raise ValueError("expected a cookie object or an exported cookie list")
+    return jar
+
+
+def save_cookies(jar, filename):
+    data = [
+        {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
+         "secure": c.secure, "expirationDate": c.expires, "hostOnly": not c.domain_specified}
+        for c in jar
+    ]
+    fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as cookie_file:
+        if hasattr(os, "fchmod"):
+            os.fchmod(cookie_file.fileno(), 0o600)
+        json.dump(data, cookie_file)
+
+
 class Display:
     BASE_FORMAT = logging.Formatter(
         fmt="[%(asctime)s] %(message)s",
@@ -328,13 +376,16 @@ class SafariBooks:
                 self.display.exit("Login: unable to find `cookies.json` file.\n"
                                   "    Please use the `--cred` or `--login` options to perform the login.")
 
-            self.session.cookies.update(json.load(open(COOKIES_FILE)))
+            try:
+                self.session.cookies.update(load_cookies(COOKIES_FILE))
+            except (OSError, ValueError, OverflowError) as error:
+                self.display.exit("Login: unable to read `cookies.json`: %s" % error)
 
         else:
             self.display.info("Logging into Safari Books Online...", state=True)
             self.do_login(*args.cred)
             if not args.no_cookies:
-                json.dump(self.session.cookies.get_dict(), open(COOKIES_FILE, 'w'))
+                save_cookies(self.session.cookies, COOKIES_FILE)
 
         self.check_login()
 
@@ -406,7 +457,7 @@ class SafariBooks:
         self.create_epub()
 
         if not args.no_cookies:
-            json.dump(self.session.cookies.get_dict(), open(COOKIES_FILE, "w"))
+            save_cookies(self.session.cookies, COOKIES_FILE)
 
         self.display.done(os.path.join(self.BOOK_PATH, self.book_id + ".epub"))
         self.display.unregister()

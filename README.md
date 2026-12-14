@@ -10,14 +10,14 @@ Before any usage please read the *O'Reilly*'s [Terms of Service](https://learnin
 - *Login through `safaribooks` no longer works due to changes in ORLY APIs.*
 - *The program needs a major refactor to include new features and integrate new APIs.*
 - **However... it still work for downloading books.**  
-(Use SSO hack: log in via browser, then copy cookies into `cookies.json`, see below and issues. Love ❤️)
+(Log in via Firefox and import your SSO cookies as described below.)
 
 ---
 
 ## Overview:
   * [Requirements & Setup](#requirements--setup)
   * [Usage](#usage)
-  * [Single Sign-On (SSO), Company, University Login](https://github.com/lorenzodifuccia/safaribooks/issues/150#issuecomment-555423085)
+  * [Single Sign-On (SSO), Company, University Login](#single-sign-on-sso-company-university-login)
   * [Calibre EPUB conversion](https://github.com/lorenzodifuccia/safaribooks#calibre-epub-conversion)
   * [Example: Download *Test-Driven Development with Python, 2nd Edition*](#download-test-driven-development-with-python-2nd-edition)
   * [Example: Use or not the `--kindle` option](#use-or-not-the---kindle-option)
@@ -45,12 +45,10 @@ requests>=2.20.0
 ```
   
 ## Usage:
-It's really simple to use, just choose a book from the library and replace in the following command:
-  * X-es with its ID, 
-  * `email:password` with your own. 
+After importing your cookies as described below, replace the X-es with the book ID:
 
 ```shell
-$ python3 safaribooks.py --cred "account_mail@mail.com:password01" XXXXXXXXXXXXX
+$ python3 safaribooks.py XXXXXXXXXXXXX
 ```
 
 The ID is the digits that you find in the URL of the book description page:  
@@ -88,12 +86,26 @@ optional arguments:
   --help               Show this help message.
 ```
   
-The first time you use the program, you'll have to specify your Safari Books Online account credentials (look [`here`](/../../issues/15) for special character).  
-The next times you'll download a book, before session expires, you can omit the credential, because the program save your session cookies in a file called `cookies.json`.  
-For **SSO**, please use the `sso_cookies.py` program in order to create the `cookies.json` file from the SSO cookies retrieved by your browser session (please follow [`these steps`](/../../issues/150#issuecomment-555423085)).  
-  
-Pay attention if you use a shared PC, because everyone that has access to your files can steal your session. 
-If you don't want to cache the cookies, just use the `--no-cookies` option and provide all time your credential through the `--cred` option or the more safe `--login` one: this will prompt you for credential during the script execution.
+#### Single Sign-On (SSO), Company, University Login
+
+Sign in to `https://learning.oreilly.com/` in Firefox, then import the O'Reilly cookies:
+
+```shell
+python3 -m pip install browser-cookie3
+python3 retrieve_cookies.py
+python3 safaribooks.py XXXXXXXXXXXXX
+```
+
+Alternatively, run `uv run --with browser-cookie3 python retrieve_cookies.py` if you use `uv`.
+If Firefox has multiple profiles, specify the profile you used to sign in:
+`python3 retrieve_cookies.py --profile /path/to/firefox/profile` (the directory containing `cookies.sqlite`).
+If your Firefox installation stores the login only in memory, the importer may not find it;
+export the cookies from Firefox to `cookies.json` instead. Both browser-exported cookie lists
+and legacy JSON name/value objects are supported. Repeat the import when the session expires.
+
+The importer reads only Firefox cookies for O'Reilly domains and overwrites `cookies.json`
+only when it finds unexpired cookies. This file contains session credentials: keep it private,
+especially on shared computers. The built-in `--cred` and `--login` methods currently do not work.
 
 You can configure proxies by setting on your system the environment variable `HTTPS_PROXY` or using the `USE_PROXY` directive into the script.
 
